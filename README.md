@@ -2,7 +2,19 @@
 
 武汉一号 0.5 米 RGB 影像的道路语义分割模型。编码器为 SegFormer MiT-B2，解码器把四个尺度的特征投影到同一通道后融合，输出与输入同尺寸的背景/道路两类 logits。
 
-这个目录对应赛道三样例要求的工程结构。推理入口是 `segmentation/inference.py`。
+当前官方最高分是 **Rot4**：同一份 Tanimoto 权重，对 0°、90°、180°、270° 分别前向，把道路概率转回原方向后平均，再以 0.5 得到类别。不平均二值掩膜。本分支的 `segmentation/inference.py` 就是这个入口。
+
+| 项目 | 结果 |
+| --- | --- |
+| 官方 mIoU | **0.8259** |
+| 道路 IoU | 0.6943 |
+| 背景 IoU | 0.9574 |
+| F1 | 0.8989 |
+| 任务 | `W1-RoadFormerv10_推理任务`，完成于 2026-12-03 |
+
+权重与单模官方 0.8135 是同一份，在本地 `outputs/exp_tanimoto_mit/best.pth`。提交包是本地 `w1-roadformer-tanimoto-rot4.tar`。两份都超过 GitHub 单文件限制，没有放进仓库。不要覆盖这个 tar，也不要覆盖 `w1-roadformer.tar` 和 `w1-roadformer-tanimoto.tar`。
+
+成绩说明在 `docs/OFFICIAL_BEST.md`，回执图在 `docker_tanimoto_rot4_assets/official_20261203_v10.png`。同一权重的八方向平均官方 mIoU 是 0.8251，低于 Rot4，不作为当前提交版本。
 
 ## 环境
 
@@ -33,7 +45,7 @@ data/
 
 有独立验证目录时用验证目录。没有时，程序会按文件名排序留出末尾 10% 做验证，并在日志里说明。正式训练请按场景划分，不要把相邻切片分到训练集和验证集两边。
 
-UInt16 归一化使用训练集的 2% 和 98% 分位数，裁剪后映射到 [0, 1]。加载 MiT-B2 预训练权重时，会在此之后再做 ImageNet 均值方差归一化。验证和推理使用训练时写进检查点的同一组参数。
+官方权重使用检查点里的固定窗，再做 ImageNet 均值方差归一化。低值为 [363, 304, 179]，高值为 [1196, 1222, 821]。不要把 uint16 除以 65535。验证和推理使用检查点里的同一组参数。
 
 ## 训练
 
@@ -43,7 +55,7 @@ UInt16 归一化使用训练集的 2% 和 98% 分位数，裁剪后映射到 [0,
 python -m segmentation.train --sample_datasets /dir/to/dataset --out_weights /dir/to/best.pth --epochs 80 --batch-size 4
 ```
 
-有 MiT-B2 编码器预训练权重时加上 `--encoder-weights weights/mit_b2.pth`。
+官方这版权重来自 RoadGIE 初始化后的纯 Tanimoto 训练，不是上面这条命令的默认损失。有 MiT-B2 编码器预训练权重时加上 `--encoder-weights weights/mit_b2.pth`。
 
 确认入口能跑通，不使用赛题影像：
 
@@ -53,7 +65,7 @@ python -m segmentation.train --demo --epochs 1 --image-size 128 --batch-size 2 -
 
 ## 推理
 
-平台传入的是数据集根目录，影像在 `test/images` 下。输出为同名 `.tif`，单波段 uint8，0 是背景，1 是道路。
+平台传入的是数据集根目录，影像在 `test/images` 下。输出为同名 `.tif`，单波段 uint8，0 是背景，1 是道路。默认就是 Rot4。
 
 ```bash
 python -m segmentation.inference --pretrained pretrained.pth --input_dataset /dir/to/dataset --output_dir /dir/to/output_dir
@@ -65,30 +77,16 @@ python -m segmentation.inference -h
 
 ## 提交镜像
 
-先把 `--out_weights` 得到的权重复制成项目根目录的 `pretrained.pth`。镜像构建时会把它复制进去，平台运行时不再另传权重。容器离线运行，依赖在构建阶段安装，镜像需小于 20GB。
+当前要上传的是 `w1-roadformer-tanimoto-rot4.tar`，不是早期的 `w1-roadformer.tar`。打包脚本是 `tools/pack_tanimoto_rot4.ps1`。它使用本地 `outputs/exp_tanimoto_mit/best.pth`，把 Rot4 推理放进镜像 `w1-roadformer:tanimoto-rot4`，再导出 tar。容器离线运行，镜像需小于 20GB。
 
 ```powershell
-copy D:\path\to\best.pth pretrained.pth
-.\pack.ps1
+.\tools\pack_tanimoto_rot4.ps1
 ```
 
-`pack.ps1` 会执行：
+本地确认：
 
 ```bash
-docker build -t w1-roadformer:latest .
-docker save w1-roadformer:latest -o w1-roadformer.tar
+docker run --rm --gpus all -v D:/data:/data w1-roadformer:tanimoto-rot4 --input_dataset /data/dataset --output_dir /data/output
 ```
 
-上传 `w1-roadformer.tar`。本地先用官方那条命令确认能跑通：
-
-```bash
-docker run --rm --gpus all -v D:/data:/data w1-roadformer:latest --input_dataset /data/dataset --output_dir /data/output
-```
-
-其中 `/data/dataset/test/images` 下放测试影像。
-
-当前仓库里的 `pretrained.pth` 只是未训练的初始权重，用来保证镜像能启动。用它打榜没有精度。正式提交前必须换成在 OGE 上训练得到的 `best.pt`。
-
-## 和初赛方案的关系
-
-初赛方案名是 W1-TopoRoadNet。W1-RoadFormer 是它现在的可训练实现：保留 SegFormer-B2、Focal + Dice、UInt16 分位归一化，以及翻转和 90° 旋转。方向卷积、边界辅助头和断裂修复留到基线指标稳定后再加。
+其中 `/data/dataset/test/images` 下放测试影像。仓库里没有 `pretrained.pth`，不能用未训练的初始权重打榜。
