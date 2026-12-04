@@ -1,10 +1,7 @@
-"""赛道三推理入口。
+"""赛道三推理入口，四方向旋转 TTA。
 
-平台执行的命令等效于：
-
-    python -m segmentation.inference --pretrained ./pretrained.pth --input_dataset /dir/to/dataset/ --output_dir /dir/to/output_dir
-
-测试影像位于 input_dataset/test/images/。输出为同名单波段 uint8 GeoTIFF，像素值是类别号：0 背景，1 道路。
+0°、90°、180°、270° 分别前向，把道路概率转回原方向后平均，再以 0.5 得到类别。
+不平均二值掩膜。权重与 E0、ImageNet 预处理和官方单模入口相同。
 """
 
 from __future__ import annotations
@@ -64,12 +61,23 @@ def load_checkpoint(path: Path, device: torch.device) -> dict:
     if sys.platform != "win32":
         pathlib.WindowsPath = pathlib.PosixPath
     try:
-        return torch.load(path, map_location=device, weights_only=False)
+        return torch.load(path, map_location='cpu', weights_only=False)
     except TypeError:
-        return torch.load(path, map_location=device)
+        return torch.load(path, map_location='cpu')
 
 
-def load_model(checkpoint_path: Path, device: torch.device) -> tuple[W1RoadFormer, Config, dict | None]:
+def _cuda_free_bytes() -> int | None:
+    if not torch.cuda.is_available():
+        return None
+    try:
+        free_b, _total_b = torch.cuda.mem_get_info()
+        return int(free_b)
+    except Exception:
+        return None
+
+
+def load_model(checkpoint_path: Path, device: torch.device) -> tuple[W1RoadFormer, Config, dict | None, torch.device]:
+    """加载权重（始终 CPU 反序列化）。CUDA 显存不够时自动回退 CPU，避免白白浪费提交次数。"""
     checkpoint = load_checkpoint(checkpoint_path, device)
     config = checkpoint.get("config") or Config()
     if isinstance(config, dict):
@@ -85,7 +93,31 @@ def load_model(checkpoint_path: Path, device: torch.device) -> tuple[W1RoadForme
         dropout=float(config_get(config, "dropout", 0.1)),
     )
     model.load_state_dict(state)
-    model.to(device).eval()
+    model.eval()
+
+    chosen = device
+    # MiT-B2 fp32 权重约 110MB，再加激活/批数据，至少预留 ~1.5GiB 再上 GPU
+    min_free = 1536 * 1024 * 1024
+    if chosen.type == "cuda":
+        free_b = _cuda_free_bytes()
+        if free_b is not None and free_b < min_free:
+            print(
+                f"CUDA free={free_b/1024**2:.1f}MiB < {min_free/1024**2:.0f}MiB，改用 CPU 推理",
+                flush=True,
+            )
+            chosen = torch.device("cpu")
+        else:
+            try:
+                model.to(chosen)
+            except torch.cuda.OutOfMemoryError as exc:
+                print(f"CUDA OOM on model.to，回退 CPU: {exc}", flush=True)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                chosen = torch.device("cpu")
+                model.to(chosen)
+    if chosen.type == "cpu":
+        model.to(chosen)
+
     if config_get(config, "norm_low", None) is not None and config_get(config, "norm_high", None) is not None:
         norm_stats = {
             "p_low": list(config_get(config, "norm_low", [])),
@@ -93,7 +125,7 @@ def load_model(checkpoint_path: Path, device: torch.device) -> tuple[W1RoadForme
         }
     else:
         norm_stats = checkpoint.get("norm_stats")
-    return model, config, norm_stats
+    return model, config, norm_stats, chosen
 
 
 def image_stats(image: np.ndarray) -> dict[str, list[float]]:
@@ -152,34 +184,34 @@ def list_test_images(dataset_dir: Path) -> list[Path]:
     return paths
 
 
+def class_map_rot4(model: torch.nn.Module, tensor: torch.Tensor, height: int, width: int) -> np.ndarray:
+    """四方向旋转的道路概率平均。tensor 为 CHW，已在 model 所在设备上。"""
+
+    views = [torch.rot90(tensor, k, dims=[1, 2]) for k in range(4)]
+    logits = model(torch.stack(views, dim=0)).float()
+    prob = torch.softmax(logits, dim=1)[:, 1]
+    acc = prob[0]
+    for k in range(1, 4):
+        acc = acc + torch.rot90(prob[k], -k, dims=[0, 1])
+    acc = acc / 4.0
+    if tuple(acc.shape[-2:]) != (height, width):
+        acc = F.interpolate(acc[None, None], size=(height, width), mode="bilinear", align_corners=False)[0, 0]
+    return (acc >= 0.5).to(torch.uint8).cpu().numpy()
+
+
 def run_inference(dataset_dir: Path, checkpoint_path: Path, output_dir: Path, device_name: str, batch_size: int) -> None:
     device = resolve_device(device_name)
-    model, config, norm_stats = load_model(checkpoint_path, device)
+    model, config, norm_stats, device = load_model(checkpoint_path, device)
     image_size = int(config_get(config, "image_size", 512))
     imagenet_norm = bool(config_get(config, "imagenet_norm", False))
     output_dir.mkdir(parents=True, exist_ok=True)
     image_paths = list_test_images(dataset_dir)
-    # MiT-B2 在 float16 下会溢出成 nan。best.pth 在验证图上已复现，推理保持 float32。
     use_fp16 = False
-    print(f"数据集推理: 共 {len(image_paths)} 张切片, 设备 {device}, 结果输出至 {output_dir}", flush=True)
-
-    pending_tensors: list[torch.Tensor] = []
-    pending_meta: list[tuple[dict, int, int, Path]] = []
-
-    def flush() -> None:
-        if not pending_tensors:
-            return
-        batch = torch.stack(pending_tensors, dim=0).to(device, non_blocking=True)
-        amp_context = torch.autocast(device_type="cuda", dtype=torch.float16) if use_fp16 else nullcontext()
-        with torch.inference_mode(), amp_context:
-            logits = model(batch)
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        for logit, (profile, height, width, out_path) in zip(logits, pending_meta):
-            save_mask(profile, class_map(logit, height, width), out_path)
-            print(f"  -> {out_path.name}", flush=True)
-        pending_tensors.clear()
-        pending_meta.clear()
+    del batch_size
+    print(
+        f"数据集推理: 共 {len(image_paths)} 张切片, 设备 {device}, rot4 TTA, 结果输出至 {output_dir}",
+        flush=True,
+    )
 
     for index, image_path in enumerate(image_paths, 1):
         print(f"[{index}/{len(image_paths)}] {image_path.name}", flush=True)
@@ -188,11 +220,29 @@ def run_inference(dataset_dir: Path, checkpoint_path: Path, output_dir: Path, de
             chw = source.read()
             height, width = source.height, source.width
         tensor, _ = prepare_tensor(chw, norm_stats, image_size, imagenet_norm)
-        pending_tensors.append(tensor)
-        pending_meta.append((profile, height, width, output_dir / f"{image_path.stem}.tif"))
-        if len(pending_tensors) >= batch_size:
-            flush()
-    flush()
+        tensor = tensor.to(device)
+        amp_context = (
+            torch.autocast(device_type="cuda", dtype=torch.float16)
+            if use_fp16 and device.type == "cuda"
+            else nullcontext()
+        )
+        try:
+            with torch.inference_mode(), amp_context:
+                prediction = class_map_rot4(model, tensor, height, width)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+        except torch.cuda.OutOfMemoryError as exc:
+            print(f"CUDA OOM on rot4，回退 CPU 重试本张: {exc}", flush=True)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            device = torch.device("cpu")
+            model.to(device)
+            tensor = tensor.to(device)
+            with torch.inference_mode():
+                prediction = class_map_rot4(model, tensor, height, width)
+        out_path = output_dir / f"{image_path.stem}.tif"
+        save_mask(profile, prediction, out_path)
+        print(f"  -> {out_path.name}", flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
